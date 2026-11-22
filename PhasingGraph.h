@@ -303,6 +303,7 @@ class VairiantGraph{
         void somaticCalling(std::map<int, RefAlt>* variants);
 
         void tagSomatic(std::map<int, RefAlt>* variants);
+        void resetOrigin();
 
         void convertNonGermlineToSomatic();
 

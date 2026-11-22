@@ -326,9 +326,11 @@ PhasingProcess::PhasingProcess(PhasingParameters params)
         chrInfo.vGraph = vGraph;
         // trans read-snp info to edge info
         vGraph->addEdge(readVariantVec, chrInfo.LOHSegments);
-        // 先 phasing、不投票：somaticCalling／tagSomatic 移到 PURPLE 之後（見下方「PURPLE 之後投票」）。
-        // 此時節點 origin 都是 ORIGIN_UNDEFINED（連 PON 也是，PON 由 somaticCalling 設定），
-        // 所以這次 phasing 是不帶 somatic 連邊的 germline phasing，只給 PURPLE 的 phased 段 BAF 用。
+        // 先 phasing、不投票：somaticCalling 移到 PURPLE 之後（見下方「PURPLE 之後投票」）。
+        // 這次 phasing 只給 PURPLE 的 phased 段 BAF 用。節點 origin 先用 caller 的 FILTER 標
+        // （tagSomatic：ClairS-TO PASS→SOMATIC），讓 caller 的 somatic 候選只用 ALT 連邊，不被當成
+        // germline het 把同一條 hap 的 read 拆開（HG008 1.0 chr17p，E08）。不依賴投票，PURPLE 仍在投票前。
+        vGraph->tagSomatic(snpFile.getVariants(contigName));
         vGraph->phasingProcess(chrInfo.posPhasingResult, chrInfo.LOHSegments, nullptr);
         std::cerr<< "(" << contigName << "," << difftime(time(NULL), chrbegin) << "s)";
     }
@@ -529,6 +531,9 @@ PhasingProcess::PhasingProcess(PhasingParameters params)
             if(vGraph == nullptr){
                 continue;
             }
+            // 第一輪 tagSomatic 標的 origin 清掉，回到原本流程投票前的狀態（somaticCalling 只會設 PON／SOMATIC，
+            // 不會把 SOMATIC 改回）。
+            vGraph->resetOrigin();
             if(!params.disableCalling){
                 // run somatic calling algorithm
                 vGraph->somaticCalling(snpFile.getVariants(chrName[chrIdx]));

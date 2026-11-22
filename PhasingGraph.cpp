@@ -1131,6 +1131,13 @@ void VairiantGraph::tagSomatic(std::map<int, RefAlt>* variants){
     }
 }
 
+// Reset every node origin to ORIGIN_UNDEFINED (state before somaticCalling).
+void VairiantGraph::resetOrigin(){
+    for(auto nodeIter = variantPosType->begin() ; nodeIter != variantPosType->end() ; nodeIter++ ){
+        nodeIter->second.origin = ORIGIN_UNDEFINED;
+    }
+}
+
 void VairiantGraph::readCorrection(std::map<double, int> *ploidyRatioMap){
     // Allocate a map for storing haplotype allele counts
     // haplotype, <position <allele, base count>>
