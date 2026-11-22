@@ -326,14 +326,10 @@ PhasingProcess::PhasingProcess(PhasingParameters params)
         chrInfo.vGraph = vGraph;
         // trans read-snp info to edge info
         vGraph->addEdge(readVariantVec, chrInfo.LOHSegments);
-        if(!params.disableCalling){
-            // run somatic calling algorithm
-            vGraph->somaticCalling(snpFile.getVariants(contigName));
-        }else{
-            vGraph->tagSomatic(snpFile.getVariants(contigName));
-        }
-        // run main algorithm
-        vGraph->phasingProcess(chrInfo.posPhasingResult, chrInfo.LOHSegments, &chrInfo.ploidyRatioMap);
+        // 先 phasing、不投票：somaticCalling／tagSomatic 移到 PURPLE 之後（見下方「PURPLE 之後投票」）。
+        // 此時節點 origin 都是 ORIGIN_UNDEFINED（連 PON 也是，PON 由 somaticCalling 設定），
+        // 所以這次 phasing 是不帶 somatic 連邊的 germline phasing，只給 PURPLE 的 phased 段 BAF 用。
+        vGraph->phasingProcess(chrInfo.posPhasingResult, chrInfo.LOHSegments, nullptr);
         std::cerr<< "(" << contigName << "," << difftime(time(NULL), chrbegin) << "s)";
     }
 
@@ -412,7 +408,7 @@ PhasingProcess::PhasingProcess(PhasingParameters params)
     // （cobalt/CobaltPipeline.cpp 的 loadChromosomes），因此不需要 -ref_genome。
     // PURPLE 的最佳解決定 purity（見下方「PURPLE → purity」），purity 又決定第二輪 phasing 與
     // methyl XGBoost refinement；phased 段 BAF 還需要第一輪 phasing 的結果。所以輸入在這裡備妥，
-    // PURPLE 在第一輪 phasing 之後、refinement 之前執行。LOH 段在這裡先複製一份。
+    // PURPLE 在第一輪 phasing（不投票）之後、投票與 refinement 之前執行。LOH 段在這裡先複製一份。
     purple::PipelineConfig purpleCfg;
     purple::InputData purpleInputs;
     purple::ChromosomeLengths purpleLengths;
@@ -453,8 +449,8 @@ PhasingProcess::PhasingProcess(PhasingParameters params)
     }
 
     // ---- PURPLE → purity ----
-    // phased 段 BAF 取第一輪 phasing 的結果：先複製一份再 export（exportPhasingResult 只改寫傳入的
-    // PosPhasingResult，不動 graph），沒有第二輪時這份副本與最終 export 相同。取 VCF 會寫成
+    // phased 段 BAF 取第一輪 phasing（不投票）的結果：先複製一份再 export（exportPhasingResult 只改寫傳入的
+    // PosPhasingResult，不動 graph）。這份 phasing 不帶 somatic 連邊，與最終 export 不一定相同。取 VCF 會寫成
     // GT 0|1／1|0 且有 PS 的 SNV（ParsingBam.cpp writeLine：GT＝genotype[0]，PS＝phaseSet[0] + 1，
     // phaseSet ≤ 0 時寫 "."）。posPhasingResult 的 key 是 0-based，AMBER 是 1-based。
     std::cerr << std::endl;
@@ -480,6 +476,19 @@ PhasingProcess::PhasingProcess(PhasingParameters params)
                 target[posEntry.first + 1] = {r.genotype[0] == "1|0", r.phaseSet[0]};
             }
         }
+        // 診斷：PURPLE 實際吃到的 phased map（只在 --purple-cpdump-dir 時寫）。PS 照 VCF 寫法 +1，
+        // 方便與輸出 VCF 的 GT／PS 直接比。
+        if(lp::CpDump::enabled()){
+            std::vector<lp::CpDump::Row> rows;
+            for(const auto &chrEntry : phased){
+                for(const auto &posEntry : chrEntry.second){
+                    rows.push_back({chrEntry.first, posEntry.first,
+                            chrEntry.first + "\t" + std::to_string(posEntry.first) + "\t"
+                            + (posEntry.second.first ? "1|0" : "0|1") + "\t" + std::to_string(posEntry.second.second + 1)});
+                }
+            }
+            lp::CpDump::writeSorted("CP-P0-phased-map", "chromosome\tposition\tGT\tPS", rows);
+        }
     }
     // germline 後置過濾要用寫進 cnv.somatic.tsv 的同一份 copy numbers（不影響 PURPLE 輸出）
     std::vector<purple::PurpleCopyNumber> purpleCopyNumbers;
@@ -502,6 +511,42 @@ PhasingProcess::PhasingProcess(PhasingParameters params)
     }
     std::cerr << std::endl;
     std::cerr << "purity: " << purity << (params.purity >= 0.0 ? " (--purity)" : "") << std::endl;
+
+    // ---- PURPLE 之後投票 ----
+    // 投票規則不變（somaticCalling 只讀三點計數、homozygous、origin，不讀 phasing 結果）。投票後重設
+    // phasing 狀態再 phasing 一次，這次 phasing 帶 somatic 連邊，取代舊流程「投票後的第一輪」；後面的
+    // TDF>0.9 第二輪／methyl refinement 沿用它的結果（與舊流程相同，第二輪不重設 LOH 段）。
+    // 要重設的狀態：posPhasingResult、LOH 段的 startHapPos／endHaplotype（edgeConnectResult 改寫，
+    // PhasingGraph.cpp:518、:521；值同 LOHSegment 建構子）、ploidyRatioMap。readHpMap 每次 phasing
+    // 對每條 read 重寫，不必重設。--dot 的 dotResult 會累積兩次 phasing 的邊。
+    {
+        std::time_t voteBegin = time(NULL);
+        std::cerr << "somatic calling after PURPLE, phasing again ... ";
+        #pragma omp parallel for schedule(dynamic) num_threads(params.numThreads)
+        for(int chrIdx = 0; chrIdx < static_cast<int>(chrName.size()); chrIdx++){
+            ChrInfo &chrInfo = chrInfoMap[chrName[chrIdx]];
+            VairiantGraph *vGraph = chrInfo.vGraph;
+            if(vGraph == nullptr){
+                continue;
+            }
+            if(!params.disableCalling){
+                // run somatic calling algorithm
+                vGraph->somaticCalling(snpFile.getVariants(chrName[chrIdx]));
+            }else{
+                vGraph->tagSomatic(snpFile.getVariants(chrName[chrIdx]));
+            }
+            chrInfo.posPhasingResult = PosPhasingResult();
+            for(LOHSegment &segment : chrInfo.LOHSegments){
+                segment.startHapPos = -1;
+                segment.endHaplotype = HAPLOTYPE_UNDEFINED;
+            }
+            chrInfo.ploidyRatioMap.clear();
+            // run main algorithm
+            vGraph->phasingProcess(chrInfo.posPhasingResult, chrInfo.LOHSegments, &chrInfo.ploidyRatioMap);
+        }
+        std::cerr << difftime(time(NULL), voteBegin) << "s\n";
+    }
+
     const somatic_refinement::Plan refinementPlan =
         somatic_refinement::makeResolvedPlan(purity, params.enableMethylXgb);
     const bool highPurity = refinementPlan.convertNonGermlineToSomatic;
