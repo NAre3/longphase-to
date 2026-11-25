@@ -471,6 +471,11 @@ void BaseVairantParser::writeLine(std::string &input, std::ofstream &resultVcf, 
                 resultVcf << "##FILTER=<ID=" << kGermlineFilterTag
                           << ",Description=\"PASS SNV judged germline by longphase-to after PURPLE (same-haplotype ALT fraction, PURPLE-expected AF, or gnomAD AC>=2)\">\n";
             }
+            if (modelAnnotation != nullptr){
+                for (const std::string &line : modelAnnotation->headerLines){
+                    resultVcf << line << "\n";
+                }
+            }
             commandLine = true;
         }
         resultVcf << input << "\n";
@@ -558,6 +563,15 @@ bool BaseVairantParser::buildDataLine(std::string &input, ChrPhasingResult &chrP
         if(relabel){
             fields[FILTER] = kGermlineFilterTag;
         }
+        // 聯合似然模型的逐點欄位（pool 內的 SNV）
+        if(modelAnnotation != nullptr && fields.size() > INFO){
+            const std::string *info = modelAnnotation->find(fields[CHROM], pos, upperCopy(fields[REF]), upperCopy(fields[ALT]));
+            if(info != nullptr){
+                std::string &infoField = fields[INFO];
+                if(infoField.empty() || infoField == "."){ infoField = *info; }
+                else { infoField += ";" + *info; }
+            }
+        }
 
         for(size_t i = 0; i < PHASING_RESULT_SIZE; ++i) {
             std::string suffix = (i > 0) ? std::to_string(i + 1) : "";
@@ -602,6 +616,8 @@ void BaseVairantParser::scanOutputRecords(const std::string &variantFile, ChrPha
     const bool savedPon = hasLPPONFilter;
     const GermlineRelabelSet *savedRelabel = germlineRelabel;
     germlineRelabel = nullptr;
+    const ModelAnnotationSet *savedAnnotation = modelAnnotation;
+    modelAnnotation = nullptr;
     std::string outLine;
     auto handle = [&](std::string &input){
         if( input.substr(0, 2) == "##" ){
@@ -655,6 +671,7 @@ void BaseVairantParser::scanOutputRecords(const std::string &variantFile, ChrPha
     hasLPNonSomaticFilter = savedNonSomatic;
     hasLPPONFilter = savedPon;
     germlineRelabel = savedRelabel;
+    modelAnnotation = savedAnnotation;
 }
 
 bool SnpParser::checkType(const VariantType type) const {

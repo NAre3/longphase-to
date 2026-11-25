@@ -1277,6 +1277,30 @@ void VairiantGraph::reassignAlleleResult(std::map<int,std::map<int,std::map<doub
     }
 }
 
+JointModelApplySummary VairiantGraph::applyJointModel(const std::map<int, bool> &snvSomatic){
+    JointModelApplySummary summary;
+    for(auto nodeIter = variantPosType->begin(); nodeIter != variantPosType->end(); nodeIter++){
+        VariantInfo &info = nodeIter->second;
+        if(info.type != SNP || info.origin == PON){
+            continue;
+        }
+        auto it = snvSomatic.find(nodeIter->first);
+        const bool somatic = it != snvSomatic.end() && it->second;
+        if(info.origin == SOMATIC && !somatic){ ++summary.voteSomaticDropped; }
+        if(info.origin != SOMATIC && somatic){ ++summary.voteNonSomaticAdded; }
+        info.origin = somatic ? SOMATIC : ORIGIN_UNDEFINED;
+        if(somatic){ ++summary.somatic; }
+    }
+    for(const auto &entry : snvSomatic){
+        if(!entry.second){ continue; }
+        auto nodeIter = variantPosType->find(entry.first);
+        if(nodeIter == variantPosType->end() || nodeIter->second.type != SNP || nodeIter->second.origin == PON){
+            ++summary.somaticNotInGraph;
+        }
+    }
+    return summary;
+}
+
 void VairiantGraph::convertNonGermlineToSomatic() {
     for(auto variantIter = variantPosType->begin(); variantIter != variantPosType->end(); variantIter++) {
         if(variantIter->second.origin != PON) {

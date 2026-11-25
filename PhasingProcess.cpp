@@ -3,7 +3,10 @@
 #include "ParsingBam.h"
 #include "SomaticRefinementPolicy.h"
 #include "GermlineFilter.h"
+#include "JointModel.h"
 
+#include <cstdio>
+#include <memory>
 #include <set>
 
 #include "amber/AmberPipeline.h"
@@ -15,6 +18,189 @@
 #include "cobalt/ReadDepth.h"
 #include "common/CpDump.h"
 #include "common/HumanChromosome.h"
+
+namespace {
+
+std::string fmtG(double v){
+    char b[40];
+    std::snprintf(b, sizeof(b), "%.6g", v);
+    return b;
+}
+std::string fmtR(double v){
+    char b[40];
+    std::snprintf(b, sizeof(b), "%.17g", v);
+    return b;
+}
+
+// TDF <= 0.9 的聯合似然模型（見建構子內的說明）。回傳 VCF 註記（模型沒有跑時為 nullptr，輸出維持投票結果）。
+std::unique_ptr<ModelAnnotationSet> runJointModel(const PhasingParameters &params, SnpParser &snpFile,
+        const std::vector<std::string> &chrName, std::map<std::string, ChrInfo> &chrInfoMap,
+        const germline_filter::Inputs &germlineInputs, const std::map<std::string, std::string> &chrString,
+        bool purpleFemale, double purpleTdf){
+    std::time_t begin = time(NULL);
+    std::cerr << "joint model ..." << std::endl;
+    // 投票後 phasing 的 export 副本（exportPhasingResult 只改寫傳入的 PosPhasingResult，不動 graph）
+    ChrPhasingResult votePhased;
+    std::vector<std::string> allChrom;
+    for(const auto &entry : chrInfoMap){ allChrom.push_back(entry.first); votePhased[entry.first]; }
+    #pragma omp parallel for schedule(dynamic) num_threads(params.numThreads)
+    for(int i = 0; i < static_cast<int>(allChrom.size()); i++){
+        ChrInfo &chrInfo = chrInfoMap.at(allChrom[i]);
+        PosPhasingResult copy = chrInfo.posPhasingResult;
+        if(chrInfo.vGraph != nullptr){ chrInfo.vGraph->exportPhasingResult(copy, chrInfo.LOHSegments); }
+        votePhased.at(allChrom[i]) = std::move(copy);
+    }
+    germline_filter::ModelInputs mi;
+    PhasingParameters paramsCopy = params;
+    if(!germline_filter::collectModelInputs(paramsCopy, snpFile, votePhased, germlineInputs, chrString, mi)){
+        std::cerr << "joint model: not run, somatic calls from the vote are kept\n";
+        return nullptr;
+    }
+    ChrPhasingResult().swap(votePhased);
+
+    // 沿錨點 HMM（E38）：ε Baum-Welch，再算每點的 leave-out q
+    std::time_t hmmBegin = time(NULL);
+    joint_model::HmmStats hs;
+    joint_model::HmmUnits units = joint_model::buildUnits(mi.chromOrder, mi.segs, mi.reads, mi.anchors, mi.phased, mi.p, hs);
+    std::map<std::string, std::vector<joint_model::HmmRead>>().swap(mi.reads);
+    int hmmIters = 0;
+    const double hmmEps = joint_model::emEps(units, hmmIters);
+    const std::vector<double> llr = joint_model::hmmQ(mi.pts, units, mi.phased, hmmEps);
+    std::cerr << "joint model: HMM units " << hs.units << ", steps " << hs.steps << ", reads " << hs.reads
+              << " (without anchor " << hs.readsNoAnchor << "), switch eps " << hmmEps << " (" << hmmIters << " iterations, "
+              << difftime(time(NULL), hmmBegin) << "s)\n";
+    joint_model::HmmUnits().swap(units);
+
+    // ω、M 似然、4 層 EM、突變譜、再 EM、判定
+    joint_model::ModelConfig cfg;
+    cfg.p = mi.p;
+    cfg.eps = mi.eps;
+    cfg.purpleFemale = purpleFemale;
+    // 名目 TDF 0.2 的組一律等權（E47 規則）。原型依樣本名判定；這裡以 PURPLE TDF < kOmegaEqualTdfMax 重現（E52 §2.7 Q4(a)），
+    // 待改成機制規則。
+    cfg.useOmega = !(purpleTdf < joint_model::kOmegaEqualTdfMax);
+    joint_model::ModelOutput mo;
+    joint_model::scorePool(mi.pts, llr, cfg, mo);
+    long nSomatic = 0, nVoteYes = 0, nAgree = 0;
+    for(size_t i = 0; i < mi.pts.size(); ++i){
+        nSomatic += mo.somatic[i];
+        nVoteYes += mi.voteYes[i];
+        nAgree += mo.somatic[i] && mi.voteYes[i];
+    }
+    std::cerr << "joint model: pool " << mi.pts.size() << ", somatic " << nSomatic << " (vote " << nVoteYes << ", both " << nAgree
+              << "); omega " << mo.omegaRule << " (PURPLE TDF " << purpleTdf << ")";
+    for(int j = 0; j < joint_model::kStrata; ++j){
+        if(mo.rhoSig[j].empty()){ continue; }
+        std::cerr << "; " << joint_model::kStratumName[j] << " n=" << mo.nPerLayer[j] << " pi_S=" << mo.rhoSig[j][0];
+    }
+    std::cerr << "\n";
+
+    // 判定寫回 graph，重設 phasing 狀態後再 phasing 一次（同投票後那一次的重設）
+    std::map<std::string, std::map<int, bool>> decision;
+    for(const auto &c : chrName){ decision[c]; }
+    for(size_t i = 0; i < mi.pts.size(); ++i){
+        bool &d = decision[mi.pts[i].chrom][mi.pts[i].pos1 - 1];
+        d = d || mo.somatic[i];
+    }
+    std::vector<JointModelApplySummary> summaries(chrName.size());
+    #pragma omp parallel for schedule(dynamic) num_threads(params.numThreads)
+    for(int chrIdx = 0; chrIdx < static_cast<int>(chrName.size()); chrIdx++){
+        ChrInfo &chrInfo = chrInfoMap[chrName[chrIdx]];
+        VairiantGraph *vGraph = chrInfo.vGraph;
+        if(vGraph == nullptr){
+            continue;
+        }
+        summaries[chrIdx] = vGraph->applyJointModel(decision.at(chrName[chrIdx]));
+        chrInfo.posPhasingResult = PosPhasingResult();
+        for(LOHSegment &segment : chrInfo.LOHSegments){
+            segment.startHapPos = -1;
+            segment.endHaplotype = HAPLOTYPE_UNDEFINED;
+        }
+        chrInfo.ploidyRatioMap.clear();
+        vGraph->phasingProcess(chrInfo.posPhasingResult, chrInfo.LOHSegments, &chrInfo.ploidyRatioMap);
+    }
+    JointModelApplySummary tot;
+    for(const auto &s : summaries){
+        tot.somatic += s.somatic; tot.somaticNotInGraph += s.somaticNotInGraph;
+        tot.voteSomaticDropped += s.voteSomaticDropped; tot.voteNonSomaticAdded += s.voteNonSomaticAdded;
+    }
+    // 不在 graph 的染色體（沒有 vGraph）上判 S 的點也算「無法輸出」
+    for(const auto &c : chrName){
+        if(chrInfoMap[c].vGraph != nullptr){ continue; }
+        for(const auto &e : decision[c]){ if(e.second){ ++tot.somaticNotInGraph; } }
+    }
+    std::cerr << "joint model: SNV nodes set somatic " << tot.somatic << " (vote SOMATIC dropped " << tot.voteSomaticDropped
+              << ", added " << tot.voteNonSomaticAdded << "); model-somatic sites not in the graph " << tot.somaticNotInGraph
+              << "; phasing again (" << difftime(time(NULL), begin) << "s)\n";
+
+    // VCF 註記
+    std::unique_ptr<ModelAnnotationSet> ann(new ModelAnnotationSet());
+    ann->headerLines = {
+        "##INFO=<ID=LPTO_POST_S,Number=1,Type=Float,Description=\"Joint model posterior of somatic (S) for SNVs in the candidate pool (TDF <= 0.9); PASS requires > 0.5 and not LPTO_FROZEN\">",
+        "##INFO=<ID=LPTO_Q,Number=1,Type=Float,Description=\"Joint model posterior that haplotype 1 carries the major copy number (anchor HMM; 0.5 outside unbalanced PURPLE segments)\">",
+        "##INFO=<ID=LPTO_SIG_LR,Number=1,Type=Float,Description=\"Trinucleotide-spectrum log likelihood ratio added to S (leave-one-chromosome-out)\">",
+        "##INFO=<ID=LPTO_STRATUM,Number=1,Type=String,Description=\"Joint model EM stratum: CTO_PASS, CTO_nonPASS, Xhemi_CTO_PASS, Xhemi_CTO_nonPASS\">",
+        "##INFO=<ID=LPTO_FROZEN,Number=0,Type=Flag,Description=\"gnomAD freeze: neither the same-haplotype ALT fraction nor the PURPLE-expected AF is decidable and gnomAD AC>=2\">",
+        std::string("##LPTO_jointModel=<sex=") + (mi.male ? "MALE" : "FEMALE") + ",sexAnchorRatio=" + fmtG(mi.sexRatio)
+            + ",purpleGender=" + (purpleFemale ? "FEMALE" : "MALE") + ",omega=" + mo.omegaRule + ",purity=" + fmtG(mi.p)
+            + ",tdf=" + fmtG(purpleTdf) + ",eps=" + fmtG(mi.eps) + ",switchEps=" + fmtG(hmmEps) + ">"
+    };
+    for(size_t i = 0; i < mi.pts.size(); ++i){
+        const joint_model::PointInput &pt = mi.pts[i];
+        std::string info = "LPTO_POST_S=" + fmtG(mo.postSig[i]) + ";LPTO_Q=" + fmtG(1 / (1 + std::exp(-llr[i])))
+            + ";LPTO_SIG_LR=" + fmtG(mo.lrSig[i]) + ";LPTO_STRATUM=" + joint_model::kStratumName[mo.bidx[i]];
+        if(pt.frozen){ info += ";LPTO_FROZEN"; }
+        ann->sites[pt.chrom][pt.pos1 - 1].push_back({{pt.ref, pt.alt}, info});
+    }
+
+    // 逐段 dump（--germline-filter-dump）：pool 每點與全組參數，供和原型比對
+    if(!params.germlineFilterDump.empty()){
+        std::ofstream d(params.germlineFilterDump);
+        d << "chrom\tpos\tref\talt\th1r\th1a\th2r\th2a\tunr\tuna\tcfr\tcfa\ttPS\tMj\tMn\tseg_idx\tseg_unbal\terr\tcto_PASS\tvote_PASS"
+             "\tHG_path\tAC\tgnomad_rm\txhemi\tci\tctx\tllr\tLM_S\tLM_Ghet\tLM_Ghom\tLM_N\tbidx\tpost_M\tlr_sig\tpost_sig\tsomatic\n";
+        static const char *hg[3] = {"H", "G", "none"};
+        for(size_t i = 0; i < mi.pts.size(); ++i){
+            const joint_model::PointInput &pt = mi.pts[i];
+            d << pt.chrom << '\t' << pt.pos1 << '\t' << pt.ref << '\t' << pt.alt << '\t' << pt.c.h1r << '\t' << pt.c.h1a << '\t'
+              << pt.c.h2r << '\t' << pt.c.h2a << '\t' << pt.c.unr << '\t' << pt.c.una << '\t' << pt.c.cfr << '\t' << pt.c.cfa << '\t'
+              << pt.tps << '\t' << fmtR(pt.Mj) << '\t' << fmtR(pt.Mn) << '\t' << pt.segIdx << '\t' << pt.segUnbal << '\t' << fmtR(pt.err) << '\t'
+              << pt.ctoPass << '\t' << static_cast<int>(mi.voteYes[i]) << '\t' << hg[mi.hgPath[i]] << '\t' << mi.ac[i] << '\t' << pt.frozen << '\t'
+              << pt.xhemi << '\t' << pt.ci << '\t' << joint_model::ctxName(pt.ci) << '\t' << fmtR(llr[i]);
+            for(int j = 0; j < joint_model::kComp; ++j){ d << '\t' << fmtR(mo.LM[i][j]); }
+            d << '\t' << mo.bidx[i] << '\t' << fmtR(mo.postM[i]) << '\t' << fmtR(mo.lrSig[i]) << '\t' << fmtR(mo.postSig[i])
+              << '\t' << static_cast<int>(mo.somatic[i]) << '\n';
+        }
+        std::ofstream m(params.germlineFilterDump + ".model.tsv");
+        m << "key\tvalue\n";
+        m << "purity\t" << fmtR(mi.p) << "\neps\t" << fmtR(mi.eps) << "\ntdf\t" << fmtR(purpleTdf) << "\nsex\t" << (mi.male ? "MALE" : "FEMALE")
+          << "\nsex_anchor_ratio\t" << fmtR(mi.sexRatio) << "\npurple_gender\t" << (purpleFemale ? "FEMALE" : "MALE")
+          << "\nswitch_eps\t" << fmtR(hmmEps) << "\nswitch_eps_iters\t" << hmmIters << "\nhmm_units\t" << hs.units << "\nhmm_steps\t" << hs.steps
+          << "\nhmm_reads\t" << hs.reads << "\nhmm_reads_no_anchor\t" << hs.readsNoAnchor << "\nomega_rule\t" << mo.omegaRule
+          << "\npool\t" << mi.pts.size() << "\nsomatic\t" << nSomatic << "\nvote_pass_in_pool\t" << nVoteYes
+          << "\nnodes_somatic\t" << tot.somatic << "\nsomatic_not_in_graph\t" << tot.somaticNotInGraph
+          << "\nvote_somatic_dropped\t" << tot.voteSomaticDropped << "\nvote_nonsomatic_added\t" << tot.voteNonSomaticAdded << "\n";
+        for(int j = 0; j < joint_model::kStrata; ++j){
+            if(mo.rhoM[j].empty()){ continue; }
+            for(int arm = 0; arm < 2; ++arm){
+                const auto &r = arm == 0 ? mo.rhoM[j] : mo.rhoSig[j];
+                m << "pi_" << (arm == 0 ? "M" : "sig") << "_" << joint_model::kStratumName[j] << "\t" << mo.nPerLayer[j];
+                for(double v : r){ m << ',' << fmtR(v); }
+                m << '\n';
+            }
+        }
+        std::ofstream o(params.germlineFilterDump + ".omega.tsv");
+        static const char *hcName[3] = {"bal", "maj", "min"};
+        o << "cntype\tn\thap\tc\tm\tomega\tin_table\n";
+        for(const auto &r : mo.omegaRows){
+            o << r.cntype << '\t' << r.n << '\t' << hcName[r.hc] << '\t' << r.c << '\t' << r.m << '\t' << fmtR(r.omega) << '\t'
+              << (mo.omega.count({std::stoi(r.cntype.substr(0, r.cntype.find('+'))), std::stoi(r.cntype.substr(r.cntype.find('+') + 1)), r.hc, r.c}) ? 1 : 0) << '\n';
+        }
+    }
+    std::cerr << "joint model total: " << difftime(time(NULL), begin) << "s\n";
+    return ann;
+}
+
+}  // namespace
 
 PhasingProcess::PhasingProcess(PhasingParameters params)
 {
@@ -492,11 +678,11 @@ PhasingProcess::PhasingProcess(PhasingParameters params)
             lp::CpDump::writeSorted("CP-P0-phased-map", "chromosome\tposition\tGT\tPS", rows);
         }
     }
-    // germline 後置過濾要用寫進 cnv.somatic.tsv 的同一份 copy numbers（不影響 PURPLE 輸出）
+    // 聯合似然模型（TDF <= 0.9）要用寫進 cnv.somatic.tsv 的同一份 copy numbers（不影響 PURPLE 輸出）
     std::vector<purple::PurpleCopyNumber> purpleCopyNumbers;
     const purple::BestFit purpleFit = purple::runFromInputs(purpleCfg, purpleInputs, purpleLengths,
             params.purpleLohFill ? &purpleLohFill : nullptr, params.purplePhasedBaf ? &phased : nullptr,
-            params.germlineFilter ? &purpleCopyNumbers : nullptr);
+            &purpleCopyNumbers);
     std::cerr<< difftime(time(NULL), purpleBegin) << "s\n";
 
     // purity 沿用舊介面的名稱，值是 tumor DNA fraction：TDF = p·ψ / (p·ψ + 2(1 − p))，
@@ -513,6 +699,11 @@ PhasingProcess::PhasingProcess(PhasingParameters params)
     }
     std::cerr << std::endl;
     std::cerr << "purity: " << purity << (params.purity >= 0.0 ? " (--purity)" : "") << std::endl;
+
+    const somatic_refinement::Plan refinementPlan =
+        somatic_refinement::makeResolvedPlan(purity, params.enableMethylXgb);
+    const bool highPurity = refinementPlan.convertNonGermlineToSomatic;
+    const bool runMethylXgb = refinementPlan.runMethylXgb;
 
     // ---- PURPLE 之後投票 ----
     // 投票規則不變（somaticCalling 只讀三點計數、homozygous、origin，不讀 phasing 結果）。投票後重設
@@ -552,10 +743,22 @@ PhasingProcess::PhasingProcess(PhasingParameters params)
         std::cerr << difftime(time(NULL), voteBegin) << "s\n";
     }
 
-    const somatic_refinement::Plan refinementPlan =
-        somatic_refinement::makeResolvedPlan(purity, params.enableMethylXgb);
-    const bool highPurity = refinementPlan.convertNonGermlineToSomatic;
-    const bool runMethylXgb = refinementPlan.runMethylXgb;
+    // ---- TDF <= 0.9：聯合似然模型（研究紀錄 2026-11-22 explore_lp_drops_to_pass_tp E52 規格、E56 實作）----
+    // 混合版：pool＝ClairS-TO PASS 的 SNV ∪ 上面投票判 SOMATIC 的 SNV（限投票範圍）。pool 內由模型判定（post(S) > .5 且
+    // 非 gnomAD 凍結），取代投票對 SNV 的判定與舊的 H／G 後置過濾；INDEL 沿用投票結果。錨點、phased het 記錄取自上面
+    // 投票後 phasing 的 export（與舊流程的輸出 VCF 相同，也就是原型讀的 VCF）。判定寫回 graph 之後再 phasing 一次。
+    // TDF > 0.9 不跑模型，流程與舊版相同。
+    germline_filter::Inputs germlineInputs;
+    germlineInputs.purpleAvailable = params.purpleEnabled();
+    germlineInputs.purplePurity = purplePurity;
+    germlineInputs.copyNumbers = &purpleCopyNumbers;
+    germlineInputs.highPurity = highPurity;
+    std::unique_ptr<ModelAnnotationSet> modelAnnotation;
+    if(!highPurity && !params.disableCalling){
+        modelAnnotation = runJointModel(params, snpFile, chrName, chrInfoMap, germlineInputs, fastaParser.chrString,
+                                        purpleInputs.amberGender == purple::Gender::FEMALE, purpleTdf);
+    }
+
     if(runMethylXgb){
         std::cerr << "run embedded methyl XGBoost refinement ... ";
         std::vector<MethylXgbApplySummary> methylXgbSummaries(chrName.size());
@@ -636,14 +839,10 @@ PhasingProcess::PhasingProcess(PhasingParameters params)
 
     // ---- germline 後置過濾（GermlineFilter.h）：PURPLE 之後、寫 VCF 之前，用同一份 BAM 與 PURPLE 結果。
     // 關閉時（--disable-germline-filter）不呼叫，寫檔走原路徑。
+    // TDF <= 0.9 的 H／G 移除已由上面的聯合似然模型取代；這裡只剩 TDF > 0.9 的 gnomAD 步驟。
     GermlineRelabelSet germlineRelabel;
-    if(params.germlineFilter){
+    if(params.germlineFilter && highPurity){
         std::time_t germlineBegin = time(NULL);
-        germline_filter::Inputs germlineInputs;
-        germlineInputs.purpleAvailable = params.purpleEnabled();
-        germlineInputs.purplePurity = purplePurity;
-        germlineInputs.copyNumbers = &purpleCopyNumbers;
-        germlineInputs.highPurity = highPurity;
         germline_filter::run(params, snpFile, chrPhasingResult, germlineInputs, germlineRelabel);
         snpFile.setGermlineRelabel(&germlineRelabel);
         std::cerr << "germline filter total: " << difftime(time(NULL), germlineBegin) << "s\n";
@@ -655,8 +854,9 @@ PhasingProcess::PhasingProcess(PhasingParameters params)
     genomicWriter.measureTime("SGE", params.outputSGE, [&]() { genomicWriter.writeSGE(); });
     genomicWriter.measureTime("LGE", params.outputLGE, [&]() { genomicWriter.writeLGE(); });
     genomicWriter.measureTime("GE", params.outputGE, [&]() { genomicWriter.writeAllEvents(); });
+    snpFile.setModelAnnotation(modelAnnotation.get());
     genomicWriter.measureTime("SNP", true, [&]() { snpFile.writeResult(chrPhasingResult, purity); });
-    if(params.germlineFilter && germlineRelabel.gtFallback > 0){
+    if(params.germlineFilter && highPurity && germlineRelabel.gtFallback > 0){
         std::cerr << "germline filter: " << germlineRelabel.gtFallback << " relabeled records had a phased input GT, written as 0/1\n";
     }
     genomicWriter.measureTime("SV", params.svFile != "", [&]() { svFile.writeResult(chrPhasingResult, purity); });

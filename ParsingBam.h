@@ -123,6 +123,24 @@ class GermlineRelabelSet {
         mutable long gtFallback = 0;
 };
 
+// 聯合似然模型的逐點 INFO 與 header 行（PhasingProcess 在 TDF <= 0.9、模型有跑時填入；writeLine 讀取）。
+// 沒有設定時（TDF > 0.9、模型沒跑）輸出與舊流程逐行相同。
+class ModelAnnotationSet {
+    public:
+        // chrom → 0-based pos → ((REF, ALT) 大寫, INFO 片段)
+        std::map<std::string, std::map<int, std::vector<std::pair<std::pair<std::string, std::string>, std::string>>>> sites;
+        // 完整 header 行（不含換行），寫在 #CHROM 行之前
+        std::vector<std::string> headerLines;
+        const std::string *find(const std::string &chrom, int pos0, const std::string &ref, const std::string &alt) const {
+            auto c = sites.find(chrom);
+            if(c == sites.end()) return nullptr;
+            auto p = c->second.find(pos0);
+            if(p == c->second.end()) return nullptr;
+            for(const auto &e : p->second){ if(e.first.first == ref && e.first.second == alt) return &e.second; }
+            return nullptr;
+        }
+};
+
 class BaseVairantParser{
 
     protected:
@@ -146,6 +164,8 @@ class BaseVairantParser{
         std::string writeLineBuf;
         // 非 nullptr 時：header 宣告 LP_germlineHG，集合內的紀錄改標籤（GermlineFilter.h）
         const GermlineRelabelSet *germlineRelabel = nullptr;
+        // 非 nullptr 時：header 加模型的 INFO 宣告，集合內的紀錄 INFO 欄附加模型欄位
+        const ModelAnnotationSet *modelAnnotation = nullptr;
         void noteHeaderLine(const std::string &input);
         // 資料行：產生與寫檔相同的輸出行（含結尾換行）；空行回傳 false
         bool buildDataLine(std::string &input, ChrPhasingResult &chrPhasingResult, std::string &outLine);
@@ -165,6 +185,7 @@ class BaseVairantParser{
         void scanOutputRecords(const std::string &variantFile, ChrPhasingResult &chrPhasingResult,
                 const std::function<void(const std::string &input, const std::string &outLine)> &onRecord);
         void setGermlineRelabel(const GermlineRelabelSet *relabel){ germlineRelabel = relabel; }
+        void setModelAnnotation(const ModelAnnotationSet *annotation){ modelAnnotation = annotation; }
 };
 
 class SnpParser : public BaseVairantParser{

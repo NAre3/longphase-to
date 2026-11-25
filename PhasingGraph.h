@@ -240,6 +240,14 @@ struct VariantBases{
     std::vector<int8_t> diffRefOffsets; //offset of each base that differs from the reference, one entry per observation; values in +-windowSize, copied unchanged from Variant::diffRefOffsets (int8_t)
 };
 
+// 聯合似然模型判定寫回 graph 的統計（PhasingProcess）
+struct JointModelApplySummary {
+    long somatic = 0;             // 設為 SOMATIC 的 SNV 節點
+    long somaticNotInGraph = 0;   // 模型判 S、但不是 graph 節點（delPos 排除或沒有 read）→ 無法輸出 PASS
+    long voteSomaticDropped = 0;  // 投票判 SOMATIC、模型判非 S（或不在 pool）的 SNV 節點
+    long voteNonSomaticAdded = 0; // 投票未判、模型判 S 的 SNV 節點
+};
+
 struct MethylXgbApplySummary {
     int applied = 0;
     int somatic = 0;
@@ -306,6 +314,10 @@ class VairiantGraph{
         void resetOrigin();
 
         void convertNonGermlineToSomatic();
+
+        // TDF <= 0.9：SNV 節點的 somatic 改由聯合似然模型決定（snvSomatic：pool 內 SNV 的 0-based 位置 → 是否判 S；
+        // 不在表內的 SNV 節點一律非 somatic）。PON 節點與 INDEL 節點（沿用投票結果）不動。
+        JointModelApplySummary applyJointModel(const std::map<int, bool> &snvSomatic);
 
         MethylXgbApplySummary refineSomaticWithMethylXgb();
 

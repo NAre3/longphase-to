@@ -177,17 +177,35 @@ struct Target {
     long cnt[11] = {0};
     long tps = -1;
     int dist = -1;
+    bool ctoPass = false;   // ClairS-TO FILTER PASS（parser originType == SOMATIC）
+    bool voteYes = false;   // 投票後 phasing 的輸出 FILTER＝PASS
 };
 struct ChromSites {
     std::vector<Anchor> anchors;     // 輸出順序
     std::set<int> passPos0;          // FILTER=PASS 的位置（不分類型）
     std::vector<Target> targets;     // PASS SNV ＋ 對照
     std::vector<Target> gtSelected;  // GT 挑到的 SNV（TDF > 0.9）
+    std::vector<std::pair<long, int>> phased;  // phased het 記錄 (PS, 1-based pos)：GT a|b、a≠b、PS 有值，不限 FILTER／類型（E38 read_phased）
 };
 
+// pool 的投票範圍（E30 scope.py，依 parser 節點：非 hom、不是最後一個節點、與下一節點距離 <= distance）。
+// 回傳是否在範圍內；cto：parser originType == SOMATIC（ClairS-TO PASS、未被 PoN 改標）。
+bool poolScope(SnpParser &snpFile, const std::string &chrom, int pos0, int distance, bool &cto){
+    cto = false;
+    std::map<int, RefAlt> *vars = snpFile.getVariants(chrom);
+    if(vars == nullptr){ return false; }
+    auto it = vars->find(pos0);
+    if(it == vars->end()){ return false; }
+    cto = it->second.originType == SOMATIC;
+    auto next = std::next(it);
+    if(it->second.homozygous || next == vars->end()){ return false; }
+    return next->first - pos0 <= distance;
+}
+
 // ---------------------------------------------------------------- pre-pass：從模擬的輸出行取位點
+// highPurity：只收 GT 挑到的 SNV（TDF > 0.9 的 gnomAD 步驟）。否則（聯合似然模型）：pool 目標、錨點、phased het 記錄。
 void collectSites(SnpParser &snpFile, const std::string &vcf, ChrPhasingResult &chrPhasingResult,
-                  bool highPurity, std::map<std::string, ChromSites> &sites, long &nRecords){
+                  bool highPurity, int distance, std::map<std::string, ChromSites> &sites, long &nRecords){
     std::vector<std::string> outF, inF;
     snpFile.scanOutputRecords(vcf, chrPhasingResult, [&](const std::string &input, const std::string &outLine){
         ++nRecords;
@@ -199,6 +217,22 @@ void collectSites(SnpParser &snpFile, const std::string &vcf, ChrPhasingResult &
         const bool snv = outF[3].size() == 1 && outF[4].size() == 1;
         ChromSites &cs = sites[chrom];
         if(flt == "PASS"){ cs.passPos0.insert(pos1 - 1); }
+        if(!highPurity){
+            // E38 read_phased：GT 為第一個 FORMAT 值，含 '|'、兩個 allele 不同且都不是 '.'，PS 依 FORMAT 位置且不是 '.'
+            std::vector<std::string> fmt = splitChar(outF[8], ':');
+            std::vector<std::string> val = splitChar(outF[9], ':');
+            const std::string &gt = val[0];
+            if(gt.find('|') != std::string::npos){
+                std::vector<std::string> al = splitChar(gt, '|');
+                auto psIt = std::find(fmt.begin(), fmt.end(), std::string("PS"));
+                long ps;
+                if(al.size() == 2 && al[0] != al[1] && al[0] != "." && al[1] != "." && psIt != fmt.end()
+                   && static_cast<size_t>(psIt - fmt.begin()) < val.size() && val[psIt - fmt.begin()] != "."
+                   && parseInt(val[psIt - fmt.begin()], ps)){
+                    cs.phased.push_back({ps, pos1});
+                }
+            }
+        }
         if(!snv){ return; }
         if(highPurity){
             if(lineMatchesSomaticGt(outLine)){
@@ -209,14 +243,19 @@ void collectSites(SnpParser &snpFile, const std::string &vcf, ChrPhasingResult &
             }
             return;
         }
-        if(flt == "PASS"){
-            Target t;
-            t.pos0 = pos1 - 1; t.ref = upper(outF[3]); t.alt = upper(outF[4]);
-            t.refB = baseIndex(t.ref[0]); t.altB = baseIndex(t.alt[0]); t.isCtrl = false;
-            cs.targets.push_back(t);
+        if(flt != "LP_PON"){
+            // pool（混合版）：ClairS-TO PASS 的 SNV ∪ 投票判 SOMATIC 的 SNV（輸出 PASS），限投票範圍內
+            bool cto = false;
+            const bool inScope = poolScope(snpFile, chrom, pos1 - 1, distance, cto);
+            if(inScope && (flt == "PASS" || cto)){
+                Target t;
+                t.pos0 = pos1 - 1; t.ref = upper(outF[3]); t.alt = upper(outF[4]);
+                t.refB = baseIndex(t.ref[0]); t.altB = baseIndex(t.alt[0]); t.isCtrl = false;
+                t.ctoPass = cto; t.voteYes = flt == "PASS";
+                cs.targets.push_back(t);
+            }
             return;
         }
-        if(flt != "LP_PON"){ return; }
         // E03 read_anchor_vcf：GT＝第一個 FORMAT 值，PS 依 FORMAT 位置
         std::vector<std::string> fmt = splitChar(outF[8], ':');
         std::vector<std::string> val = splitChar(outF[9], ':');
@@ -313,8 +352,11 @@ int readBase(const bam1_t *b, int q){
     switch(bam_seqi(bam_get_seq(b), q)){ case 1: return 0; case 2: return 1; case 4: return 2; case 8: return 3; default: return -1; }
 }
 
+// targets：逐點 hap 計數（E03 count_hap）。anchorSeg（每個投票錨點所在的不平衡段序號，-1＝不在）非空時，
+// 另做 E36 seg_reads 的段內逐 read 指派：每條 read 在每個 (段, PS) 只用段內、同 PS 的錨點投票，指派 h1／h2 者存進 segReads。
 void countChromosome(const std::vector<std::string> &bamFiles, const std::string &fasta, const std::string &chrom,
-                     const VoteAnchors &va, std::vector<Target> &targets, long &nReads){
+                     const VoteAnchors &va, std::vector<Target> &targets, long &nReads,
+                     const std::vector<int> &anchorSeg, std::vector<joint_model::HmmRead> &segReads){
     // block：最近錨點（排除同位置）的 PS，距離相同取左邊（count_hap）
     const std::vector<int> &apos = va.pos;
     for(Target &t : targets){
@@ -363,9 +405,13 @@ void countChromosome(const std::vector<std::string> &bamFiles, const std::string
             const long re = bam_endpos(b);
             const long ta = std::lower_bound(tpos.begin(), tpos.end(), rs) - tpos.begin();
             const long tb = std::lower_bound(tpos.begin(), tpos.end(), re) - tpos.begin();
-            if(ta >= tb){ continue; }
             const long aa = std::lower_bound(apos.begin(), apos.end(), rs) - apos.begin();
             const long ab = std::lower_bound(apos.begin(), apos.end(), re) - apos.begin();
+            bool segAnchor = false;
+            if(!anchorSeg.empty()){
+                for(long i = aa; i < ab; ++i){ if(anchorSeg[i] >= 0){ segAnchor = true; break; } }
+            }
+            if(ta >= tb && !segAnchor){ continue; }
             const uint8_t *qual = bam_get_qual(b);
             // 錨點票：鹼基＝ALT → 帶 ALT 的 hap；＝REF → 另一條；其他或 BQ<10 不投
             queryPositions(b, apos.data() + aa, static_cast<int>(ab - aa), qa);
@@ -384,6 +430,26 @@ void countChromosome(const std::vector<std::string> &bamFiles, const std::string
                 if(it == tally.end()){ tally.push_back({va.ps[i], {0, 0}}); it = tally.end() - 1; }
                 (h == 1 ? it->second.first : it->second.second) += 1;
             }
+            if(segAnchor){
+                // E36 seg_reads：(段, PS) 分組；v1+v2<2 未指派；max>=2 且 max>=2·min 指派；其他衝突
+                std::vector<std::pair<std::pair<int, long>, std::pair<long, long>>> segTally;
+                for(long i = aa; i < ab; ++i){
+                    const int h = vhap[i - aa];
+                    if(h == 0 || anchorSeg[i] < 0){ continue; }
+                    const std::pair<int, long> k{anchorSeg[i], va.ps[i]};
+                    auto it = std::find_if(segTally.begin(), segTally.end(), [&](const auto &e){ return e.first == k; });
+                    if(it == segTally.end()){ segTally.push_back({k, {0, 0}}); it = segTally.end() - 1; }
+                    (h == 1 ? it->second.first : it->second.second) += 1;
+                }
+                for(const auto &e : segTally){
+                    const long v1 = e.second.first, v2 = e.second.second;
+                    const long tot = v1 + v2, mx = std::max(v1, v2), mn = std::min(v1, v2);
+                    if(tot >= 2 && mx >= 2 && mx >= 2 * mn){
+                        segReads.push_back({e.first.first, e.first.second, v1 > v2 ? 1 : 2, rs, re});
+                    }
+                }
+            }
+            if(ta >= tb){ continue; }
             queryPositions(b, tpos.data() + ta, static_cast<int>(tb - ta), qt);
             for(long j = ta; j < tb; ++j){
                 Target &t = targets[j];
@@ -576,18 +642,17 @@ void addRelabel(GermlineRelabelSet &relabel, const std::string &chrom, const Tar
 void run(const PhasingParameters &params, SnpParser &snpFile, ChrPhasingResult &chrPhasingResult,
          const Inputs &inputs, GermlineRelabelSet &relabel){
     const std::time_t begin = time(NULL);
-    std::cerr << "germline filter: " << (inputs.highPurity
-        ? "TDF > 0.9, H/G off, gnomAD AC>=2 on GT-selected SNVs"
-        : "TDF <= 0.9, H+G with pseudo-het anchors excluded, gnomAD AC>=2 where both are undecidable") << "\n";
-    if(!inputs.highPurity && (!inputs.purpleAvailable || inputs.copyNumbers == nullptr || inputs.copyNumbers->empty())){
-        std::cerr << "germline filter: PURPLE result not available, filter not applied\n";
+    // TDF <= 0.9 的 H／G 移除段已由聯合似然模型取代（PhasingProcess：collectModelInputs → JointModel）。
+    if(!inputs.highPurity){
+        std::cerr << "germline filter: TDF <= 0.9 is handled by the joint model; nothing to do\n";
         return;
     }
+    std::cerr << "germline filter: TDF > 0.9, H/G off, gnomAD AC>=2 on GT-selected SNVs\n";
     std::unique_ptr<Gnomad> gnomad;
     if(params.germlineGnomad.empty()){
         std::cerr << "germline filter: no gnomAD file (--germline-gnomad), gnomAD part skipped"
-                  << (inputs.highPurity ? "; nothing to do at TDF > 0.9" : "; H/G only") << "\n";
-        if(inputs.highPurity){ return; }
+                  << "; nothing to do at TDF > 0.9" << "\n";
+        return;
     }
     else{
         gnomad.reset(new Gnomad(params.germlineGnomad));
@@ -600,7 +665,7 @@ void run(const PhasingParameters &params, SnpParser &snpFile, ChrPhasingResult &
     // ---- 輸出紀錄模擬
     std::map<std::string, ChromSites> sites;
     long nRecords = 0;
-    collectSites(snpFile, params.snpFile, chrPhasingResult, inputs.highPurity, sites, nRecords);
+    collectSites(snpFile, params.snpFile, chrPhasingResult, true, params.distance, sites, nRecords);
     std::cerr << "germline filter: scanned " << nRecords << " records (" << difftime(time(NULL), begin) << "s)\n";
 
     std::ofstream dump;
@@ -610,7 +675,7 @@ void run(const PhasingParameters &params, SnpParser &snpFile, ChrPhasingResult &
     }
 
     // ---- TDF > 0.9：GT 挑到的 SNV 全部查 gnomAD
-    if(inputs.highPurity){
+    {
         long n = 0, removed = 0;
         if(dump.is_open()){ dump << "chrom\tpos\tref\talt\tAC\tremoved\n"; }
         for(auto &entry : sites){
@@ -626,6 +691,37 @@ void run(const PhasingParameters &params, SnpParser &snpFile, ChrPhasingResult &
                   << ", gnomAD records without AC " << gnomad->missingAc << " (" << difftime(time(NULL), begin) << "s)\n";
         return;
     }
+}
+
+// ---------------------------------------------------------------- 聯合似然模型的輸入（TDF <= 0.9）
+// 原本 TDF <= 0.9 的 H／G 後置過濾，其計數、err、ε、偽 het 錨點排除、H／G 可判性與 gnomAD 搬到這裡給模型共用：
+//   - 計數對象由「輸出 PASS 的 SNV」擴成 pool（ClairS-TO PASS ∪ 投票判 SOMATIC，限投票範圍；E52 D1）；
+//   - 同一次 BAM 走訪另做段內逐 read 指派（E36 seg_reads），給沿錨點 HMM；
+//   - H／G 只用來判 gnomAD 凍結（H、G 都不可判且 AC >= 2），不再移除。
+bool collectModelInputs(const PhasingParameters &params, SnpParser &snpFile, ChrPhasingResult &votePhased,
+                        const Inputs &inputs, const std::map<std::string, std::string> &chrString, ModelInputs &out){
+    const std::time_t begin = time(NULL);
+    if(!inputs.purpleAvailable || inputs.copyNumbers == nullptr || inputs.copyNumbers->empty()){
+        std::cerr << "joint model: PURPLE result not available\n";
+        return false;
+    }
+    std::unique_ptr<Gnomad> gnomad;
+    if(params.germlineGnomad.empty()){
+        std::cerr << "joint model: no gnomAD file (--germline-gnomad), gnomAD freeze skipped\n";
+    }
+    else{
+        gnomad.reset(new Gnomad(params.germlineGnomad));
+        if(!gnomad->ok()){
+            std::cerr << "joint model: cannot open gnomAD file or its tabix index: " << params.germlineGnomad << "\n";
+            exit(EXIT_FAILURE);
+        }
+    }
+
+    // ---- 輸出紀錄模擬（投票後 phasing 的 export）
+    std::map<std::string, ChromSites> sites;
+    long nRecords = 0;
+    collectSites(snpFile, params.snpFile, votePhased, false, params.distance, sites, nRecords);
+    std::cerr << "joint model: scanned " << nRecords << " records (" << difftime(time(NULL), begin) << "s)\n";
 
     // ---- PURPLE：與 purity.tsv／cnv.somatic.tsv 相同的四位小數
     const double p = std::stod(purple::formatNumber(inputs.purplePurity));
@@ -638,8 +734,38 @@ void run(const PhasingParameters &params, SnpParser &snpFile, ChrPhasingResult &
     for(auto &entry : segIndex.byChrom){
         std::stable_sort(entry.second.begin(), entry.second.end(), [](const Segment &a, const Segment &b){ return a.start < b.start; });
     }
+    // HMM 的段表：chr1–22、X（E36 segments），a＝round(max)、b＝round(min)、unbal＝a≠b、x＝小數 minor（E37 minor_x）
+    out.chromOrder.clear();
+    for(int i = 1; i <= 22; ++i){ out.chromOrder.push_back("chr" + std::to_string(i)); }
+    out.chromOrder.push_back("chrX");
+    const std::set<std::string> hmmChrom(out.chromOrder.begin(), out.chromOrder.end());
+    out.segs.clear();
+    std::map<std::string, std::vector<std::pair<int, int>>> segStart;   // chrom → (start, seg idx)，start 排序
+    for(const auto &cn : *inputs.copyNumbers){
+        if(!hmmChrom.count(cn.chromosome)){ continue; }
+        joint_model::HmmSegment sg;
+        sg.chrom = cn.chromosome; sg.start = cn.start; sg.end = cn.end;
+        const double mj = std::stod(purple::formatNumber(purple::majorAlleleCopyNumber(cn)));
+        const double mn = std::stod(purple::formatNumber(purple::minorAlleleCopyNumber(cn)));
+        double a, b;
+        joint_model::cnAB(mj, mn, a, b);
+        sg.unbal = a != b;
+        sg.x = joint_model::minorX(mj, mn, sg.unbal, a, b);
+        sg.a = a;
+        segStart[sg.chrom].push_back({sg.start, static_cast<int>(out.segs.size())});
+        out.segs.push_back(sg);
+    }
+    for(auto &e : segStart){ std::stable_sort(e.second.begin(), e.second.end()); }
+    auto segOf = [&](const std::string &chrom, int pos1){
+        auto it = segStart.find(chrom);
+        if(it == segStart.end()){ return -1; }
+        auto up = std::upper_bound(it->second.begin(), it->second.end(), std::make_pair(pos1, std::numeric_limits<int>::max()));
+        if(up == it->second.begin()){ return -1; }
+        --up;
+        return pos1 <= out.segs[up->second].end ? up->second : -1;
+    };
 
-    // ---- 偽 het 錨點（E09 excl9）、對照、投票錨點
+    // ---- 偽 het 錨點（E09 excl9）、對照、投票錨點（與舊 H／G 過濾相同）
     long nAnchors = 0, nAtPass = 0, nNoAd = 0, nFallback = 0, nExcluded = 0, nExcludedMain = 0;
     std::map<std::string, VoteAnchors> vote;
     for(auto &entry : sites){
@@ -697,7 +823,6 @@ void run(const PhasingParameters &params, SnpParser &snpFile, ChrPhasingResult &
             cs.targets.push_back(t);
         }
         std::stable_sort(cs.targets.begin(), cs.targets.end(), [](const Target &x, const Target &y){ return x.pos0 < y.pos0; });
-        // 投票錨點依位置排序（輸出 VCF 本來就排序；保險起見）
         std::vector<size_t> order(va.pos.size());
         for(size_t i = 0; i < order.size(); ++i){ order[i] = i; }
         std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y){ return va.pos[x] < va.pos[y]; });
@@ -708,22 +833,45 @@ void run(const PhasingParameters &params, SnpParser &snpFile, ChrPhasingResult &
         }
         va = std::move(sorted);
     }
-    std::cerr << "germline filter: anchors " << nAnchors << " (at PASS positions " << nAtPass << ", input AD unknown " << nNoAd
+    std::cerr << "joint model: anchors " << nAnchors << " (at PASS positions " << nAtPass << ", input AD unknown " << nNoAd
               << ", segment fallback " << nFallback << "), pseudo-het excluded " << nExcluded
               << " (E07 rule alone would exclude " << nExcludedMain << ")\n";
 
-    // ---- BAM 計數
+    // 每個投票錨點所在的不平衡段（E36 count36 只做 a≠b 的段）
+    std::map<std::string, std::vector<int>> anchorSeg;
+    for(const auto &entry : vote){
+        std::vector<int> &as = anchorSeg[entry.first];
+        as.assign(entry.second.pos.size(), -1);
+        bool any = false;
+        for(size_t i = 0; i < entry.second.pos.size(); ++i){
+            const int si = segOf(entry.first, entry.second.pos[i] + 1);
+            if(si >= 0 && out.segs[si].unbal){ as[i] = si; any = true; }
+        }
+        if(!any){ as.clear(); }
+    }
+
+    // ---- BAM 計數（pool＋對照的逐點計數；不平衡段的逐 read 指派）
     std::vector<std::string> chroms;
-    for(const auto &entry : sites){ if(!entry.second.targets.empty()){ chroms.push_back(entry.first); } }
+    for(const auto &entry : sites){
+        if(!entry.second.targets.empty() || !anchorSeg[entry.first].empty()){ chroms.push_back(entry.first); }
+    }
     std::vector<long> readsPerChrom(chroms.size(), 0);
+    std::vector<std::vector<joint_model::HmmRead>> segReads(chroms.size());
     const std::time_t countBegin = time(NULL);
     #pragma omp parallel for schedule(dynamic) num_threads(params.numThreads)
     for(int i = 0; i < static_cast<int>(chroms.size()); ++i){
-        countChromosome(params.bamFile, params.fastaFile, chroms[i], vote.at(chroms[i]), sites.at(chroms[i]).targets, readsPerChrom[i]);
+        countChromosome(params.bamFile, params.fastaFile, chroms[i], vote.at(chroms[i]), sites.at(chroms[i]).targets,
+                        readsPerChrom[i], anchorSeg.at(chroms[i]), segReads[i]);
     }
-    long nReads = 0;
-    for(long r : readsPerChrom){ nReads += r; }
-    std::cerr << "germline filter: BAM reads used " << nReads << " (" << difftime(time(NULL), countBegin) << "s)\n";
+    long nReads = 0, nSegReads = 0;
+    out.reads.clear();
+    for(size_t i = 0; i < chroms.size(); ++i){
+        nReads += readsPerChrom[i];
+        nSegReads += static_cast<long>(segReads[i].size());
+        if(!segReads[i].empty()){ out.reads[chroms[i]] = std::move(segReads[i]); }
+    }
+    std::cerr << "joint model: BAM reads used " << nReads << ", segment-assigned reads " << nSegReads
+              << " (" << difftime(time(NULL), countBegin) << "s)\n";
 
     // ---- ε 與 err（E06 v2：剔除疑似 hom-alt 對照）
     long baseTot = 0, baseThird = 0, baseN = 0;
@@ -742,7 +890,7 @@ void run(const PhasingParameters &params, SnpParser &snpFile, ChrPhasingResult &
     long wrong[4] = {0}, total[4] = {0}, used[4] = {0}, nCtrl[4] = {0}, nCtrlExcl[4] = {0};
     long wrong0[4] = {0}, total0[4] = {0};
     std::ofstream ctrlDump;
-    if(dump.is_open()){
+    if(!params.germlineFilterDump.empty()){
         ctrlDump.open(params.germlineFilterDump + ".ctrl.tsv");
         ctrlDump << "chrom\tpos\tref\talt\th1r\th1a\th2r\th2a\tunr\tuna\tcfr\tcfa\toth\tvote_sum\tn_voted\ttPS\tseg\tnG\tkG\thomalt_like\n";
     }
@@ -770,12 +918,12 @@ void run(const PhasingParameters &params, SnpParser &snpFile, ChrPhasingResult &
     double err[4];
     for(int g = 0; g < 4; ++g){ err[g] = std::max(static_cast<double>(wrong[g]) / std::max(total[g], 1L), kErrFloor); }
     auto errOf = [&](int st){ return (st < 3 && used[st] >= kMinCtrlPerSeg) ? err[st] : err[3]; };
-    std::cerr << "germline filter: eps " << eps << " (raw " << epsRaw << ", " << baseN << " controls)";
+    std::cerr << "joint model: eps " << eps << " (raw " << epsRaw << ", " << baseN << " controls)";
     for(int g = 0; g < 4; ++g){
         std::cerr << "; err " << (g == 3 ? "all" : segName(g)) << " " << err[g] << " (" << used[g] << "/" << nCtrl[g] << " controls)";
     }
     std::cerr << "\n";
-    if(dump.is_open()){
+    if(!params.germlineFilterDump.empty()){
         std::ofstream errDump(params.germlineFilterDump + ".err.tsv");
         errDump << "seg\tn_ctrl\tn_excl\terr_noexcl\terr_used\n";
         for(int g = 0; g < 4; ++g){
@@ -790,17 +938,36 @@ void run(const PhasingParameters &params, SnpParser &snpFile, ChrPhasingResult &
         }
     }
 
-    // ---- 判定（E09 decide9＋gnu9）
-    long nPass = 0, nH = 0, nG = 0, nNone = 0, rmH = 0, rmG = 0, rmGn = 0, noneHit = 0;
-    if(dump.is_open()){
-        dump.precision(10);
-        dump << "chrom\tpos\tref\talt\th1r\th1a\th2r\th2a\tunr\tuna\tcfr\tcfa\toth\tvote_sum\tn_voted\ttPS\tnear_anchor_dist"
-                "\tMj\tMn\tseg\terr\tk\tn\tkG\tnG\tH_judge\tH_rm\tH_LR\tfmax_H\tG_judge\tG_rm\tG_LR\tfmax_G\tHG_path\tAC\tremoved\n";
+    // ---- 性別（E41 sex_call）：投票錨點密度，染色體長度取 reference 的 .fai
+    std::map<std::string, long> anchorsPerChrom;
+    long anchorsX = 0;
+    for(const auto &entry : vote){
+        anchorsPerChrom[entry.first] = static_cast<long>(entry.second.pos.size());
+        for(int pos0 : entry.second.pos){ if(joint_model::nonParX(entry.first, pos0 + 1)){ ++anchorsX; } }
     }
+    std::map<std::string, long> chromLen;
+    {
+        std::ifstream fai(params.fastaFile + ".fai");
+        std::string line;
+        std::vector<std::string> f;
+        while(std::getline(fai, line)){
+            splitTabs(line, f);
+            long len;
+            if(f.size() >= 2 && parseInt(f[1], len)){ chromLen[f[0]] = len; }
+        }
+    }
+    out.sexRatio = joint_model::sexAnchorRatio(anchorsPerChrom, anchorsX, chromLen);
+    out.male = out.sexRatio < joint_model::kMaleRatioMax;
+
+    // ---- pool 每點：段 CN、err、gnomAD 凍結（H／G 都不可判且 AC >= 2）、三核苷酸
+    out.p = p; out.eps = eps;
+    out.pts.clear(); out.voteYes.clear(); out.hgPath.clear(); out.ac.clear();
+    long nPool = 0, nH = 0, nG = 0, nNone = 0, nFrozen = 0, nCto = 0, nVote = 0;
     for(const auto &entry : sites){
+        auto seqIt = chrString.find(entry.first);
         for(const Target &t : entry.second.targets){
             if(t.isCtrl){ continue; }
-            ++nPass;
+            ++nPool;
             double mj, mn;
             segIndex.find(entry.first, t.pos0 + 1, mj, mn);
             const int st = segType(mj, mn);
@@ -808,52 +975,56 @@ void run(const PhasingParameters &params, SnpParser &snpFile, ChrPhasingResult &
             const double q = 1 - e;
             const HapSummary s = summarize(t.cnt);
             const std::vector<double> fs = hCandidates(p, mj, mn, e);
-            const double fmaxH = *std::max_element(fs.begin(), fs.end());
-            bool hj = false, hrm = false;
-            double hlr = kNaN;
-            if(s.n > 0 && !s.noAlt){
-                hj = hJudgeable(s.n, q, fs);
-                hlr = hLr(s.k, s.n, q, fs);
-                hrm = hj && hlr > 0;
-            }
+            bool hj = false;
+            if(s.n > 0 && !s.noAlt){ hj = hJudgeable(s.n, q, fs); }
             const GStates g = gStates(p, mj, mn, eps);
-            bool gj = false, grm = false;
-            double glr = kNaN;
-            if(g.ok && s.nG > 0){
-                gj = gJudgeable(s.nG, g);
-                glr = gLr(s.kG, s.nG, g);
-                grm = gj && glr > 0;
-            }
-            const char *path = hj ? "H" : (gj ? "G" : "none");
-            bool rm = hj ? hrm : (gj ? grm : false);
+            bool gj = false;
+            if(g.ok && s.nG > 0){ gj = gJudgeable(s.nG, g); }
             long ac = -1;
-            if(hj){ ++nH; if(rm){ ++rmH; } }
-            else if(gj){ ++nG; if(rm){ ++rmG; } }
+            bool frozen = false;
+            int path = hj ? 0 : (gj ? 1 : 2);
+            if(hj){ ++nH; }
+            else if(gj){ ++nG; }
             else{
                 ++nNone;
-                if(gnomad){
-                    ac = gnomad->maxAc(entry.first, t.pos0 + 1, t.ref, t.alt);
-                    if(ac >= 0){ ++noneHit; }
-                    if(ac >= kMinGnomadAc){ rm = true; ++rmGn; }
-                }
+                if(gnomad){ ac = gnomad->maxAc(entry.first, t.pos0 + 1, t.ref, t.alt); frozen = ac >= kMinGnomadAc; }
             }
-            if(rm){ addRelabel(relabel, entry.first, t); }
-            if(dump.is_open()){
-                dump << entry.first << '\t' << t.pos0 + 1 << '\t' << t.ref << '\t' << t.alt;
-                for(int c = 0; c < 11; ++c){ dump << '\t' << t.cnt[c]; }
-                dump << '\t' << t.tps << '\t' << t.dist << '\t' << mj << '\t' << mn << '\t' << segName(st) << '\t' << e
-                     << '\t' << s.k << '\t' << s.n << '\t' << s.kG << '\t' << s.nG
-                     << '\t' << hj << '\t' << hrm << '\t' << hlr << '\t' << fmaxH
-                     << '\t' << gj << '\t' << grm << '\t' << glr << '\t' << (g.ok ? g.fmax : kNaN)
-                     << '\t' << path << '\t' << ac << '\t' << rm << '\n';
-            }
+            if(frozen){ ++nFrozen; }
+            joint_model::PointInput pt;
+            pt.chrom = entry.first; pt.pos1 = t.pos0 + 1; pt.ref = t.ref; pt.alt = t.alt;
+            pt.c.h1r = t.cnt[0]; pt.c.h1a = t.cnt[1]; pt.c.h2r = t.cnt[2]; pt.c.h2a = t.cnt[3];
+            pt.c.unr = t.cnt[4]; pt.c.una = t.cnt[5]; pt.c.cfr = t.cnt[6]; pt.c.cfa = t.cnt[7];
+            pt.err = e; pt.Mj = mj; pt.Mn = mn;
+            pt.segIdx = segOf(entry.first, t.pos0 + 1);
+            pt.segUnbal = pt.segIdx >= 0 && out.segs[pt.segIdx].unbal;
+            pt.tps = t.tps;
+            pt.ctoPass = t.ctoPass;
+            pt.frozen = frozen;
+            pt.xhemi = out.male && joint_model::nonParX(entry.first, t.pos0 + 1);
+            pt.ci = seqIt == chrString.end() ? -1 : joint_model::ctxIndex(seqIt->second, t.pos0 + 1, t.ref, t.alt);
+            if(t.ctoPass){ ++nCto; }
+            if(t.voteYes){ ++nVote; }
+            out.pts.push_back(pt);
+            out.voteYes.push_back(t.voteYes);
+            out.hgPath.push_back(path);
+            out.ac.push_back(ac);
         }
     }
-    std::cerr << "germline filter: PASS SNVs " << nPass << "; H decidable " << nH << " (germline " << rmH
-              << "), G decidable " << nG << " (germline " << rmG << "), neither " << nNone;
-    if(gnomad){ std::cerr << " (gnomAD hit " << noneHit << ", AC>=2 " << rmGn << ")"; }
-    std::cerr << "; relabeled " << (rmH + rmG + rmGn) << " as " << kGermlineFilterTag
+    // ---- HMM 的錨點與 phased het 記錄
+    out.anchors.clear(); out.phased.clear();
+    for(const auto &entry : vote){
+        auto &v = out.anchors[entry.first];
+        for(size_t i = 0; i < entry.second.pos.size(); ++i){ v.push_back({entry.second.pos[i] + 1, entry.second.ps[i]}); }
+    }
+    for(const auto &entry : sites){
+        for(const auto &ph : entry.second.phased){ out.phased[{entry.first, ph.first}].push_back(ph.second); }
+    }
+    for(auto &e : out.phased){ std::sort(e.second.begin(), e.second.end()); }
+    std::cerr << "joint model: pool SNVs " << nPool << " (ClairS-TO PASS " << nCto << ", vote SOMATIC " << nVote
+              << "); H decidable " << nH << ", G decidable " << nG << ", neither " << nNone << " (gnomAD AC>=2 frozen " << nFrozen
+              << "); sex anchor ratio " << out.sexRatio << " (" << (out.male ? "MALE" : "FEMALE") << ")"
               << " (" << difftime(time(NULL), begin) << "s)\n";
+    return true;
 }
 
 }

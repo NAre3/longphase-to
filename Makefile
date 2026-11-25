@@ -10,7 +10,7 @@ CPPFLAGS = -std=c++17 -g -Wall -O3 -fopenmp
 LDFLAGS  =
 LIBS     =
 
-OBJ = GermlineFilter.o Haplotag.o ParsingBam.o Util.o HaplotagProcess.o PhasingProcess.o Phasing.o PhasingGraph.o MethylXgbModel.o MethylXgbFeatureExtraction.o ModCall.o ModCallParsingBam.o ModCallProcess.o main.o $(AMBER_OBJ)
+OBJ = GermlineFilter.o JointModel.o Haplotag.o ParsingBam.o Util.o HaplotagProcess.o PhasingProcess.o Phasing.o PhasingGraph.o MethylXgbModel.o MethylXgbFeatureExtraction.o ModCall.o ModCallParsingBam.o ModCallProcess.o main.o $(AMBER_OBJ)
 
 # ---- AMBER 整合 ----
 #
@@ -124,6 +124,11 @@ $(OBJDIR)/purple/%.o: purple/%.cpp | $(DEPDIR)
 
 MethylXgbModel.o: MethylXgbModel.cpp MethylXgbModel.h MethylXgbModelData.inc
 
+# 聯合似然模型的 A 層測試入口（tests/joint_model_test.cpp）：只連模型本體 JointModel.o 與 htslib（取 reference）。
+# 不在 all 裡；需要時 make joint_model_test。
+joint_model_test: tests/joint_model_test.cpp JointModel.o
+	$(CXX) $(ALL_CPPFLAGS) $(ALL_LDFLAGS) -o $@ tests/joint_model_test.cpp JointModel.o $(HTSLIB_LIB)
+
 $(DEPDIR):
 	mkdir -p $@
 
@@ -135,7 +140,7 @@ mostlyclean:
 	-rm -rf $(DEPDIR)
 
 clean: mostlyclean
-	-rm -f $(PROGRAMS)
+	-rm -f $(PROGRAMS) joint_model_test
 
 distclean: clean
 	-rm -f config.cache config.h config.log config.mk config.status
