@@ -505,21 +505,6 @@ void BaseVairantParser::writeLine(std::string &input, std::ofstream &resultVcf, 
             haplotypeIter = phasingResultPtr->genotype.begin();
         }
 
-        // refine FILTER field based on PON and somatic status if not disabled
-        if (!params->disableRefineSomatic) {
-            bool isSomatic = (phasingResultPtr != nullptr && phasingResultPtr->somatic);
-            const std::string &chr = fields[CHROM];
-            int pos = std::stoi(fields[POS]) - 1;
-            std::string &filterField = fields[FILTER];
-            if (isPON(chr, pos, fields)) {
-                filterField = "LP_PON";
-            } else if (isSomatic) {
-                filterField = "PASS";
-            } else {
-                filterField = "LP_nonSomatic";
-            }
-        }
-
         for(size_t i = 0; i < PHASING_RESULT_SIZE; ++i) {
             std::string suffix = (i > 0) ? std::to_string(i + 1) : "";
             // this pos has been phased
@@ -531,6 +516,28 @@ void BaseVairantParser::writeLine(std::string &input, std::ofstream &resultVcf, 
             else{
                 formatSample.setGTFlagAndValue("GT", "", suffix);
                 formatSample.addFlagAndValue("PS", -1, suffix);
+            }
+        }
+
+        // refine FILTER field based on PON and the written GT if not disabled.
+        // The FILTER follows the output GT: PASS exactly when the GT written above is a somatic
+        // genotype (0|0, 0|. or .|0). Deciding from PhasingResult.somatic instead let the two disagree:
+        // homozygous somatic records phased inside LOH got a somatic GT without the flag
+        // (PhasingGraph.cpp exportPhasingResult), and a homozygous node that starts an LOH segment kept the
+        // flag set in PhasingGraph.cpp edgeConnectResult with no genotype, so it was written as PASS with
+        // the caller's 1/1 GT (exportPhasingResult's emplace does not replace that entry).
+        if (!params->disableRefineSomatic) {
+            const std::string &chr = fields[CHROM];
+            int pos = std::stoi(fields[POS]) - 1;
+            std::string &filterField = fields[FILTER];
+            const std::string outGT = formatSample.getValue("GT");
+            const bool isSomatic = (outGT == "0|0" || outGT == "0|." || outGT == ".|0");
+            if (isPON(chr, pos, fields)) {
+                filterField = "LP_PON";
+            } else if (isSomatic) {
+                filterField = "PASS";
+            } else {
+                filterField = "LP_nonSomatic";
             }
         }
 
