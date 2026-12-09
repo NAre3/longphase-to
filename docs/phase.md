@@ -143,18 +143,18 @@ PURPLE tumor purity arguments (PURPLE runs by default with the GRCh38 HMF resour
    --disable-purple                       use the built-in tumor purity estimate instead of PURPLE.
    --hmf-resource-dir=DIR                 directory of the HMF resource files. default: resources/ next to the longphase-to binary,
                                           or ../share/longphase-to/resources relative to it
-                                          giving any AMBER/COBALT file option below replaces the bundled set,
-                                          so all required AMBER and COBALT files must then be given.
+                                          giving --amber-loci, --amber-excluded-bed, --cobalt-gc-profile or --cobalt-excluded-regions replaces the bundled set,
+                                          so all four must then be given; --cobalt-diploid-bed replaces only the bundled diploid BED.
    --amber-loci=NAME                      AmberGermlineSites.38.tsv.gz. enables the AMBER consumer on the shared BAM scan.
    --amber-excluded-bed=NAME              tumorOnlyExcludedSnp.38.bed. required together with --amber-loci.
-   --amber-output-dir=DIR                 write <sample>.amber.baf.tsv.gz, .amber.qc and .amber.baf.pcf into DIR.
+   --amber-output-dir=DIR                 write <sample>.amber.baf.tsv.gz, .amber.qc and .amber.baf.pcf into DIR (created if missing).
    --amber-sample=NAME                    sample id used for the AMBER output file names.
    --amber-min-base-quality=Num           AMBER base quality threshold. default:13
    --amber-min-map-quality=Num            AMBER mapping quality threshold. default:50
    --cobalt-gc-profile=NAME               GC_profile.1000bp.38.cnp. enables the COBALT consumer.
    --cobalt-excluded-regions=NAME         excluded regions tsv. required together with --cobalt-gc-profile.
    --cobalt-diploid-bed=NAME              tumor-only diploid bed.gz. optional.
-   --cobalt-output-dir=DIR                write <sample>.cobalt.ratio.tsv.gz, .cobalt.ratio.pcf and .cobalt.gc.median.tsv.
+   --cobalt-output-dir=DIR                write <sample>.cobalt.ratio.tsv.gz, .cobalt.ratio.pcf and .cobalt.gc.median.tsv into DIR (created if missing).
    --cobalt-sample=NAME                   sample id used for the COBALT output file names.
    --cobalt-min-map-quality=Num           COBALT mapping quality threshold. default:10
    --ensembl_data_dir=DIR                 Ensembl data cache for PURPLE. optional: used only for the DeletedGenes QC count.

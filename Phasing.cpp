@@ -8,6 +8,8 @@
 #include <getopt.h>
 #include <unistd.h>
 #include <limits>
+#include <filesystem>
+#include <system_error>
 
 
 #define SUBPROGRAM "phase"
@@ -58,18 +60,18 @@ static const char *CORRECT_USAGE_MESSAGE =
 "   --disable-purple                       use the built-in tumor purity estimate instead of PURPLE.\n"
 "   --hmf-resource-dir=DIR                 directory of the HMF resource files. default: resources/ next to the longphase-to binary,\n"
 "                                          or ../share/longphase-to/resources relative to it\n"
-"                                          giving any AMBER/COBALT file option below replaces the bundled set,\n"
-"                                          so all required AMBER and COBALT files must then be given.\n"
+"                                          giving --amber-loci, --amber-excluded-bed, --cobalt-gc-profile or --cobalt-excluded-regions replaces the bundled set,\n"
+"                                          so all four must then be given; --cobalt-diploid-bed replaces only the bundled diploid BED.\n"
 "   --amber-loci=NAME                      AmberGermlineSites.38.tsv.gz. enables the AMBER consumer on the shared BAM scan.\n"
 "   --amber-excluded-bed=NAME              tumorOnlyExcludedSnp.38.bed. required together with --amber-loci.\n"
-"   --amber-output-dir=DIR                 write <sample>.amber.baf.tsv.gz, .amber.qc and .amber.baf.pcf into DIR.\n"
+"   --amber-output-dir=DIR                 write <sample>.amber.baf.tsv.gz, .amber.qc and .amber.baf.pcf into DIR (created if missing).\n"
 "   --amber-sample=NAME                    sample id used for the AMBER output file names.\n"
 "   --amber-min-base-quality=Num           AMBER base quality threshold. default:13\n"
 "   --amber-min-map-quality=Num            AMBER mapping quality threshold. default:50\n"
 "   --cobalt-gc-profile=NAME               GC_profile.1000bp.38.cnp. enables the COBALT consumer.\n"
 "   --cobalt-excluded-regions=NAME         excluded regions tsv. required together with --cobalt-gc-profile.\n"
 "   --cobalt-diploid-bed=NAME              tumor-only diploid bed.gz. optional.\n"
-"   --cobalt-output-dir=DIR                write <sample>.cobalt.ratio.tsv.gz, .cobalt.ratio.pcf and .cobalt.gc.median.tsv.\n"
+"   --cobalt-output-dir=DIR                write <sample>.cobalt.ratio.tsv.gz, .cobalt.ratio.pcf and .cobalt.gc.median.tsv into DIR (created if missing).\n"
 "   --cobalt-sample=NAME                   sample id used for the COBALT output file names.\n"
 "   --cobalt-min-map-quality=Num           COBALT mapping quality threshold. default:10\n"
 "   --ensembl_data_dir=DIR                 Ensembl data cache for PURPLE. optional: used only for the DeletedGenes QC count.\n"
@@ -348,6 +350,18 @@ namespace opt
 // 依序找：執行檔旁的 resources/（release 壓縮檔、repo 根目錄），
 // 以及 <執行檔目錄>/../share/longphase-to/resources（Docker 映像安裝到 /usr/local 的配置）。
 // 都沒有時回傳第一個，呼叫端會因缺檔而警告並改用內建 purity 估計。
+// --amber-output-dir／--cobalt-output-dir：不存在時建立（含上層目錄），建立失敗是輸入錯誤。
+static bool makeOutputDir(const std::string &dir, const char *option)
+{
+    std::error_code error;
+    std::filesystem::create_directories(dir, error);
+    if(error || !std::filesystem::is_directory(dir, error)){
+        std::cerr << SUBPROGRAM << ": cannot create the " << option << " directory " << dir << ".\n";
+        return false;
+    }
+    return true;
+}
+
 static std::string defaultHmfResourceDir()
 {
     char path[4096];
@@ -560,8 +574,12 @@ void PhasingOptions(int argc, char** argv)
         const std::string cobaltGcProfile = dir + "/GC_profile.1000bp.38.cnp.gz";
         const std::string cobaltExcludedRegions = dir + "/excluded_regions.38.tsv";
         const std::string cobaltDiploidBed = dir + "/DiploidRegions.38.bed.gz";
+        // --cobalt-diploid-bed 有給時保留使用者的檔案，只補其他四個。
+        const bool diploidGiven = !opt::cobaltDiploidBed.empty();
+        std::vector<std::string> wanted = {amberLoci, amberExcludedBed, cobaltGcProfile, cobaltExcludedRegions};
+        if(!diploidGiven){ wanted.push_back(cobaltDiploidBed); }
         std::vector<std::string> missing;
-        for(const std::string &path : {amberLoci, amberExcludedBed, cobaltGcProfile, cobaltExcludedRegions, cobaltDiploidBed}){
+        for(const std::string &path : wanted){
             std::ifstream openFile(path.c_str());
             if(!openFile.is_open()){ missing.push_back(path); }
         }
@@ -570,7 +588,7 @@ void PhasingOptions(int argc, char** argv)
             opt::amberExcludedBed = amberExcludedBed;
             opt::cobaltGcProfile = cobaltGcProfile;
             opt::cobaltExcludedRegions = cobaltExcludedRegions;
-            opt::cobaltDiploidBed = cobaltDiploidBed;
+            if(!diploidGiven){ opt::cobaltDiploidBed = cobaltDiploidBed; }
         }else if(explicitDir){
             for(const std::string &path : missing){
                 std::cerr << SUBPROGRAM << ": HMF resource file " << path << " not found.\n";
@@ -616,6 +634,8 @@ void PhasingOptions(int argc, char** argv)
             std::cerr << SUBPROGRAM
                       << ": --amber-output-dir and --amber-sample must be given together.\n";
             die = true;
+        }else if(!opt::amberOutputDir.empty() && !makeOutputDir(opt::amberOutputDir, "--amber-output-dir")){
+            die = true;
         }
     }
 
@@ -640,6 +660,8 @@ void PhasingOptions(int argc, char** argv)
         if(opt::cobaltOutputDir.empty() != opt::cobaltSample.empty()){
             std::cerr << SUBPROGRAM
                       << ": --cobalt-output-dir and --cobalt-sample must be given together.\n";
+            die = true;
+        }else if(!opt::cobaltOutputDir.empty() && !makeOutputDir(opt::cobaltOutputDir, "--cobalt-output-dir")){
             die = true;
         }
     }
