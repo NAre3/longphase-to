@@ -102,6 +102,16 @@ check accepted "AMBER prescan failed: amber sites file has a row with 1 fields" 
     --amber-loci=loci.tsv --amber-excluded-bed="$res/tumorOnlyExcludedSnp.38.bed" \
     --cobalt-gc-profile="$res/GC_profile.1000bp.38.cnp.gz" --cobalt-excluded-regions="$res/excluded_regions.38.tsv"
 
+# --cobalt-diploid-bed alone keeps the user's file (a missing one is an error) and takes the other files from resources/.
+check rejected "File missing_diploid.bed.gz not exist" present --cobalt-diploid-bed=missing_diploid.bed.gz
+cp "$res/DiploidRegions.38.bed.gz" "$work/my_diploid.bed.gz"
+check accepted "AMBER prescan" present --cobalt-diploid-bed=my_diploid.bed.gz
+
+# --amber-output-dir and --cobalt-output-dir are created when missing; an impossible path is an error.
+check accepted "cannot create" absent --amber-output-dir=new/amber --amber-sample=S --cobalt-output-dir=new/cobalt --cobalt-sample=S
+[ -d "$work/new/amber" ] && [ -d "$work/new/cobalt" ] || { echo "FAIL: output directories were not created"; fail=1; }
+check rejected "cannot create the --amber-output-dir directory" present --amber-output-dir=in.vcf/amber --amber-sample=S
+
 # Several BAM files are pooled for AMBER/COBALT only when their chromosome dictionaries match;
 # otherwise PURPLE falls back to the built-in estimate before the AMBER prescan.
 printf '@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:248956422\n@SQ\tSN:chr2\tLN:242193529\n' > "$work/a.sam"
